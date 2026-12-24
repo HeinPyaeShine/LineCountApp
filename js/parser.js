@@ -5,14 +5,21 @@ export function calculateInclusiveLines(start, end) {
   return Math.abs(end - start) + 1;
 }
 
+function normalizeEpisodeKey(ep) {
+  const clean = String(ep || '').trim();
+  if (!clean || clean === '?' || clean.toUpperCase() === 'E?') return '?';
+  return clean.toLowerCase();
+}
+
 export function buildDuplicateKey(rec) {
   const name = (rec.project_name || '').trim().toLowerCase();
-  const ep = (rec.episode || 'E?').trim().toLowerCase();
+  const ep = normalizeEpisodeKey(rec.episode);
   return `${name}|${ep}|${rec.start_line}|${rec.end_line}`;
 }
 
 export function formatRecordLine(rec) {
-  const ep = (rec.episode || '').trim() || 'E?';
+  const rawEp = (rec.episode || '').trim();
+  const ep = !rawEp || rawEp.toUpperCase() === 'E?' ? '?' : rawEp;
   return `${rec.project_name} ${ep} (${rec.start_line}-${rec.end_line})=${rec.total_lines}`;
 }
 
@@ -33,65 +40,217 @@ function toAsciiDigits(str) {
   return str.replace(/[၀-၉]/g, (ch) => String(MYANMAR_DIGITS.indexOf(ch)));
 }
 
+function isAsciiAlnum(ch) {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+function isBounded(text, start, end) {
+  return !isAsciiAlnum(text[start - 1]) && !isAsciiAlnum(text[end]);
+}
+
 function removeSpan(text, index, length) {
   if (index < 0 || length <= 0) return text;
   return `${text.slice(0, index)} ${text.slice(index + length)}`;
 }
 
-function extractLineRange(text) {
-  const masked = text
-    .replace(/\b\d{4}-\d{1,2}-\d{1,2}\b/g, (m) => ' '.repeat(m.length))
-    .replace(/\b\d{1,2}-\d{1,2}-\d{4}\b/g, (m) => ' '.repeat(m.length));
+function maskSpans(pattern, text) {
+  return text.replace(pattern, (match) => ' '.repeat(match.length));
+}
 
-  const re = /(?:^|[\s._\-(\[])(\d{1,6}\s*[-–—~]\s*\d{1,6})(?=$|[\s._\-.)\]])/g;
+function maskBounded(pattern, text) {
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+  const re = new RegExp(pattern.source, flags);
+  return text.replace(re, (match, ...args) => {
+    const offset = args[args.length - 2];
+    return isBounded(text, offset, offset + match.length)
+      ? ' '.repeat(match.length)
+      : match;
+  });
+}
+
+function stripCopySuffix(stem) {
+  let clean = stem.replace(/\s*-\s*copy$/i, '');
+  const dupMatch = clean.match(/\s*\(([1-9])\)$/);
+  if (dupMatch) {
+    const prefix = clean.slice(0, dupMatch.index);
+    if (/\d/.test(toAsciiDigits(prefix))) {
+      clean = prefix;
+    }
+  }
+  return clean;
+}
+
+function extractLineRange(text, { allowReversed = false, allowUnderscore = false, cueInfo = null } = {}) {
+  const norm = toAsciiDigits(text);
+  let masked = maskSpans(/\b\d{4}-\d{1,2}-\d{1,2}\b/g, norm);
+  masked = maskSpans(/\b\d{1,2}-\d{1,2}-\d{4}\b/g, masked);
+
+  const dashRe = /(\d{1,6}\s*[-–—~]\s*\d{1,6})/g;
+  let lastDash = null;
   let match;
-  let last = null;
 
-  while ((match = re.exec(masked)) !== null) {
+  while ((match = dashRe.exec(masked)) !== null) {
     const token = match[1];
+    const startIdx = match.index;
+    const endIdx = startIdx + token.length;
+    if (!isBounded(norm, startIdx, endIdx)) continue;
+
     const [rawStart, rawEnd] = token.split(/\s*[-–—~]\s*/);
     const start = Number(rawStart);
     const end = Number(rawEnd);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < 1) continue;
+    if (!allowReversed && start > end) continue;
 
-    if (Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end >= 1) {
-      const offset = match[0].indexOf(token);
-      last = { start, end, index: match.index + offset, length: token.length };
-    }
-    re.lastIndex = Math.max(re.lastIndex, match.index + match[0].length);
+    lastDash = { start, end, index: startIdx, length: token.length };
   }
 
-  return last;
+  if (lastDash) return lastDash;
+  if (!allowUnderscore) return null;
+
+  const candidates = [];
+  const underRe = /(\d{1,6})_(\d{1,6})/g;
+
+  while ((match = underRe.exec(masked)) !== null) {
+    const [full, rawStart, rawEnd] = match;
+    const startIdx = match.index;
+    const endIdx = startIdx + full.length;
+    underRe.lastIndex = startIdx + rawStart.length + 1;
+
+    if (!isBounded(norm, startIdx, endIdx)) continue;
+
+    const start = Number(rawStart);
+    const end = Number(rawEnd);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || start >= end) continue;
+
+    const rangeLen = end - start + 1;
+    const atStart = norm.slice(0, startIdx).replace(/[\s\[(_\-.,]/g, '') === '';
+    const isEndYear = end >= 1900 && end <= 2099;
+    let exactCue = false;
+    let nearCue = false;
+
+    if (cueInfo?.valid) {
+      const cc = cueInfo.cueCount;
+      exactCue = (cueInfo.start === start && cueInfo.end === end) || rangeLen === cc;
+      nearCue = Math.abs(rangeLen - cc) <= Math.max(10, cc * 0.35);
+    }
+
+    if (isEndYear && !nearCue) continue;
+    if (!atStart && end < 20 && !nearCue) continue;
+
+    const score = (exactCue ? 100 : 0) + (nearCue ? 50 : 0) + (atStart ? 20 : 0);
+    candidates.push({
+      score,
+      index: startIdx,
+      range: { start, end, index: startIdx, length: full.length }
+    });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => a.score - b.score || a.index - b.index);
+  return candidates[candidates.length - 1].range;
 }
 
+const TECH_MASKS = [
+  /[\[(][0-9a-fA-F]{8}[\])]/gi,
+  /\d{3,4}x\d{3,4}/gi,
+  /\d{3,4}[pi]/gi,
+  /[248]k/gi,
+  /(?:x|h)\.?26[45]/gi,
+  /\d{1,2}bit/gi,
+  /\d{1,3}(?:\.\d+)?fps/gi,
+  /av1/gi,
+  /(?:ddp?|ac|mp|eac)[\s._-]*\d(?:\.\d)?/gi,
+  /\d\.\d/g,
+  /\d{4}-\d{1,2}-\d{1,2}/g,
+  /\d{1,2}-\d{1,2}-\d{4}/g,
+  /\d+(?:st|nd|rd|th)[\s._-]*(?:season|cour|part)/gi,
+  /(?:season|s|cour)[\s._-]*\d{1,2}/gi,
+  /(?:part|pt|vol(?:ume)?|ch(?:apter)?|disc|cd|ova|ona)[\s._-]*\d{1,3}/gi,
+  /\d+(?:st|nd|rd|th)/gi,
+  /v\d+/gi,
+  /(?:19|20)\d{2}/g
+];
+
 function extractEpisode(text) {
-  const patterns = [
+  const norm = toAsciiDigits(text);
+
+  const explicitRules = [
     {
-      re: /(?:^|[\s._\-(\[])(S\d{1,2}\s*E\d{1,4})(?=$|[\s._\-)\]])/i,
-      format: (raw) => raw.replace(/\s+/g, '').toUpperCase()
+      re: /(S\d{1,2}\s*E\d{1,4})(?:v\d+)?/gi,
+      checkBounds: true,
+      format: (m) => m[1].replace(/\s+/g, '').toUpperCase()
     },
     {
-      re: /(?:^|[\s._\-(\[])((?:ep(?:isode)?|e)[\s._-]*0*(\d{1,4}))(?=$|[\s._\-)\]])/i,
-      format: (_, num) => `E${Number(num)}`
+      re: /((?:ep(?:isode)?|e)[\s._-]*0*(\d{1,4}))(?:v\d+|end)?/gi,
+      checkBounds: true,
+      skip: (m) => /^e[\s._-]/i.test(m[1]) && Number(m[2]) >= 1900 && Number(m[2]) <= 2099,
+      format: (m) => `E${Number(m[2])}`
     },
     {
-      re: /(?:^|[\s._\-(\[])(အပိုင်း[\s._-]*([0-9၀-၉]{1,4}))(?=$|[\s._\-)\]])/u,
-      format: (_, num) => `E${Number(toAsciiDigits(num))}`
+      re: /(အပိုင်း[\s._-]*(\d{1,4}))/g,
+      checkBounds: true,
+      format: (m) => `E${Number(m[2])}`
+    },
+    {
+      re: /(#[\s._-]*0*(\d{1,4}))/g,
+      checkBounds: true,
+      format: (m) => `E${Number(m[2])}`
+    },
+    {
+      re: /(第\s*0*(\d{1,4})\s*[話集])/g,
+      checkBounds: false,
+      format: (m) => `E${Number(m[2])}`
+    },
+    {
+      re: /(0*(\d{1,4})\s*[話集])/g,
+      checkBounds: true,
+      format: (m) => `E${Number(m[2])}`
     }
   ];
 
-  for (const { re, format } of patterns) {
-    const match = text.match(re);
-    if (!match) continue;
-    const token = match[1];
-    const offset = match[0].indexOf(token);
-    return {
-      episode: format(token, match[2]),
-      index: match.index + offset,
-      length: token.length
-    };
+  for (const rule of explicitRules) {
+    let match;
+    while ((match = rule.re.exec(norm)) !== null) {
+      if (rule.checkBounds && !isBounded(norm, match.index, match.index + match[0].length)) {
+        continue;
+      }
+      if (rule.skip?.(match)) continue;
+      return {
+        episode: rule.format(match),
+        index: match.index,
+        length: match[1].length
+      };
+    }
   }
 
-  return { episode: 'E?', index: -1, length: 0 };
+  let masked = norm;
+  for (const mask of TECH_MASKS) {
+    masked = maskBounded(mask, masked);
+  }
+
+  const bareRe = /(0*(\d{1,4}))(?:v\d+|end)?/gi;
+  let lastBare = null;
+  let match;
+
+  while ((match = bareRe.exec(masked)) !== null) {
+    if (!isBounded(masked, match.index, match.index + match[0].length)) continue;
+    const num = Number(match[2]);
+    if (num >= 0 && num <= 1999) {
+      lastBare = {
+        episode: `E${num}`,
+        index: match.index,
+        length: match[1].length
+      };
+    }
+  }
+
+  return lastBare || { episode: '?', index: -1, length: 0 };
 }
 
 function cleanSeriesName(raw) {
@@ -101,10 +260,12 @@ function cleanSeriesName(raw) {
   }
 
   name = name
-    .replace(/\(\s*\)/g, ' ')
-    .replace(/\[\s*\]/g, ' ')
-    .replace(/\{\s*\}/g, ' ')
-    .replace(/^[\s\-–—_.,:;()[\]]+|[\s\-–—_.,:;()[\]]+$/g, '')
+    .replace(/[\[(]\s*[0-9a-fA-F]{8}\s*[\])]/g, ' ')
+    .replace(/\(\s*\d{3,4}[pi]\s*\)|\[\s*\d{3,4}[pi]\s*\]/gi, ' ')
+    .replace(/(^|[\s._\-])\d{3,4}[pi](?=$|[\s._\-])/gi, '$1 ')
+    .replace(/\(\s*\)|\[\s*\]|\{\s*\}/g, ' ')
+    .replace(/^[\s\-–—_.,:;]+|[\s\-–—_.,:;]+$/g, '')
+    .replace(/\s*-\s*-\s*/g, ' - ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
@@ -161,11 +322,15 @@ export function parseSrtContent(rawText) {
 }
 
 export function parseSrtFile(fileName, content) {
-  const rawStem = fileName.replace(/\.srt$/i, '');
-  const withoutCopySuffix = rawStem.replace(/(\s*\(\d+\)|\s*-\s*copy)$/i, '');
+  const rawStem = stripCopySuffix(fileName.replace(/\.srt$/i, ''));
+  const cueInfo = parseSrtContent(content);
 
-  const range = extractLineRange(withoutCopySuffix);
-  const afterRange = range ? removeSpan(withoutCopySuffix, range.index, range.length) : withoutCopySuffix;
+  const range = extractLineRange(rawStem, {
+    allowReversed: false,
+    allowUnderscore: true,
+    cueInfo
+  });
+  const afterRange = range ? removeSpan(rawStem, range.index, range.length) : rawStem;
   const ep = extractEpisode(afterRange);
   const afterEpisode = ep.index >= 0 ? removeSpan(afterRange, ep.index, ep.length) : afterRange;
   const projectName = cleanSeriesName(afterEpisode);
@@ -185,9 +350,8 @@ export function parseSrtFile(fileName, content) {
     };
   }
 
-  const parsedContent = parseSrtContent(content);
-  if (!parsedContent.valid) {
-    return { valid: false, error: `Could not read "${fileName}": ${parsedContent.error}` };
+  if (!cueInfo.valid) {
+    return { valid: false, error: `Could not read "${fileName}": ${cueInfo.error}` };
   }
 
   return {
@@ -195,9 +359,9 @@ export function parseSrtFile(fileName, content) {
     record: {
       project_name: projectName,
       episode: ep.episode,
-      start_line: parsedContent.start,
-      end_line: parsedContent.end,
-      total_lines: parsedContent.total,
+      start_line: cueInfo.start,
+      end_line: cueInfo.end,
+      total_lines: cueInfo.total,
       source: 'content',
       file_name: fileName
     }
@@ -206,7 +370,7 @@ export function parseSrtFile(fileName, content) {
 
 export function validateRecordFields({ projectName, episode, startLine, endLine }) {
   const cleanName = String(projectName || '').trim();
-  const cleanEp = String(episode || '').trim() || 'E?';
+  const cleanEp = String(episode || '').trim() || '?';
   const start = Number(startLine);
   const end = Number(endLine);
 
@@ -247,7 +411,7 @@ export function parseBatchInput(rawInput, existingRecords) {
 
   for (const token of tokens) {
     const cleanedToken = token.replace(/=\s*\d+\s*$/, '').trim();
-    const range = extractLineRange(cleanedToken);
+    const range = extractLineRange(cleanedToken, { allowReversed: true, allowUnderscore: false });
 
     if (!range) {
       errors.push(`Invalid range: "${token}". Use format like "Tank Chair Ep7 1-52".`);
