@@ -261,6 +261,11 @@ function escapeHtml(value) {
   return div.innerHTML.replace(/"/g, '"');
 }
 
+function normalizeDisplayEpisode(raw) {
+  const clean = String(raw || '').trim();
+  return !clean || clean.toUpperCase() === 'E?' ? '?' : clean;
+}
+
 function notify(message) {
   const el = $('toast');
   el.textContent = message;
@@ -319,7 +324,7 @@ function renderGuide() {
       </div>
       <div class="guide-card">
         <h4>၂။ ဖိုင်အမည်နှင့် ဖိုင်အတွင်းပိုင်း အလိုအလျောက်ဖတ်နည်း</h4>
-        <p>မည်သည့် <code>.srt</code> ဖိုင်အမည်ကိုမဆို လက်ခံပါသည်။ နာမည်တွင် <code>46-120</code> ကဲ့သို့ လိုင်းနံပါတ်ပါလျှင် နာမည်မှ ရယူပြီး၊ မပါလျှင် (ဥပမာ <code>train.srt</code>) ဖိုင်တစ်ခုလုံးကို ဖတ်၍ <code>train E? (20-85)=66</code> ပုံစံဖြင့် အလိုအလျောက် ထုတ်ပေးပါမည်။</p>
+        <p>မည်သည့် <code>.srt</code> ဖိုင်အမည်ကိုမဆို လက်ခံပါသည်။ နာမည်တွင် <code>46-120</code> သို့မဟုတ် <code>၁၃၁_၁၉၅</code> ကဲ့သို့ လိုင်းနံပါတ်ပါလျှင် နာမည်မှ ရယူပြီး၊ မပါလျှင် (ဥပမာ <code>train.srt</code>) ဖိုင်တစ်ခုလုံးကို ဖတ်၍ <code>train ? (20-85)=66</code> ပုံစံဖြင့် ထုတ်ပေးပါမည်။ အပိုင်းနံပါတ်မပါပါက <code>?</code> ဟု ပြပေးပါမည်။</p>
       </div>
       <div class="guide-card">
         <h4>၃။ VPN မလို၊ ဒေတာ မရောနှောပါ</h4>
@@ -351,7 +356,7 @@ function renderGuide() {
     </div>
     <div class="guide-card">
       <h4>2. Universal Filenames & Full-File Reading</h4>
-      <p>Every <code>.srt</code> filename is accepted. If a filename contains a line range (e.g. <code>46-120</code>), it is read from the name (<code>NAME</code>). If not (e.g. <code>train.srt</code>), the full file is scanned for cue numbers and formatted automatically (<code>FILE</code>) as <code>train E? (20-85)=66</code>.</p>
+      <p>Every <code>.srt</code> filename is accepted, including bare episode numbers (e.g. <code>Dandivine 12(261-325).srt</code>) and Burmese-digit underscore ranges (e.g. <code>၁၃၁_၁၉၅_..._12_480p.srt</code>). If no range is in the name (e.g. <code>train.srt</code>), the full file is scanned and formatted (<code>FILE</code>) as <code>train ? (20-85)=66</code>. Missing episode numbers display as <code>?</code>.</p>
     </div>
     <div class="guide-card">
       <h4>3. Local Multi-User Boards (No VPN, No Database)</h4>
@@ -433,8 +438,8 @@ function renderRecords() {
 
   $('recordsBody').innerHTML = visible
     .map((rec) => {
-      const epText = rec.episode || 'E?';
-      const isMissingEp = epText === 'E?';
+      const epText = normalizeDisplayEpisode(rec.episode);
+      const isMissingEp = epText === '?';
       const srcTag =
         rec.source === 'content'
           ? `<span class="src-tag" title="${escapeHtml(t('srcFileTip'))}">FILE</span>`
@@ -619,7 +624,7 @@ function openEditModal(id) {
 
   $('editId').value = rec.id;
   $('editProject').value = rec.project_name;
-  $('editEpisode').value = rec.episode || 'E?';
+  $('editEpisode').value = normalizeDisplayEpisode(rec.episode);
   $('editStart').value = rec.start_line;
   $('editEnd').value = rec.end_line;
   $('editFormError').hidden = true;
@@ -734,7 +739,6 @@ function closeModals() {
   });
 }
 
-// Event bindings
 $('uploadFolderBtn').addEventListener('click', () => $('folderInput').click());
 $('uploadSrtBtn').addEventListener('click', () => $('srtInput').click());
 
@@ -978,7 +982,6 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeModals();
 });
 
-// Boot
 $('activeUserName').textContent = currentUser;
 saveRecentBoard(currentUser);
 loadBoardRecords();
